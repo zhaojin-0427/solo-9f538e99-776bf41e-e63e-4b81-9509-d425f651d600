@@ -137,28 +137,53 @@ def _validate_rows(tubes, voices):
 
 
 def _base_from_form(form, tubes):
-    base = (form.get("base_tube") or "").strip()
-    if not base and tubes:
-        base = tubes[0]["code"]
-    return base
+    """Resolve the base code carried by a submission.
+
+    Legacy rule: a request that does not send ``base_tube`` at all (old
+    integrations / API callers) falls back to the first entered tube, as
+    before.  The bench page's selector always sends the field; an explicit
+    empty value means the craftsman cleared the choice (the selected tube was
+    deleted/emptied) and must pick again, so the empty string is returned and
+    the caller turns it into a "please reselect" error.
+    """
+    codes = [t["code"] for t in tubes]
+    if "base_tube" not in form:
+        return codes[0] if codes else ""
+    return (form.get("base_tube") or "").strip()
+
+
+def _base_selection_error(base, tubes):
+    """Return a user-facing error when the submitted base cannot be used."""
+    if not tubes:
+        # Let validate_input report the missing/incorrect rows first.
+        return None
+    codes = {t["code"] for t in tubes}
+    if not base:
+        return "请重新选择基准管：基准管为空（所选管可能已删除或清空）"
+    if base not in codes:
+        return f"基准管 {base} 不在本次录入的管表中，请重新选择基准管"
+    return None
 
 
 def _form_defaults():
+    # Code/position cells start empty and use the T{i}/S{i} text as a
+    # placeholder, so rows the craftsman never touches stay completely empty
+    # and are skipped ("只填用到的行").
     return {
         "tubes": [
-            {"code": f"T{i + 1}", "length_mm": "", "freq_hz": "", "cut_max_mm": ""}
+            {"code": "", "length_mm": "", "freq_hz": "", "cut_max_mm": ""}
             for i in range(ROWS)
         ],
         "voices": [
             {
-                "position": f"S{i + 1}",
+                "position": "",
                 "ratio": "",
                 "tol_hz": "",
                 "lock_tube": "none",
             }
             for i in range(ROWS)
         ],
-        "base_tube": "T1",
+        "base_tube": "",
     }
 
 
@@ -185,7 +210,7 @@ def _form_from_data(page_data):
     codes = {t["code"] for t in page_data["tubes"]}
     if stored_base not in codes:
         stored_base = page_data["tubes"][0]["code"] if page_data["tubes"] else None
-    form["base_tube"] = stored_base or "T1"
+    form["base_tube"] = stored_base or ""
     return form
 
 
@@ -318,20 +343,23 @@ def bench(page):
 def solve_page(page):
     if page not in PAGES:
         return "未知页面", 404
+    raw_form = _raw_form_from_request(request.form)
     try:
         tubes = _tubes_from_form(request.form)
         voices = _voices_from_form(request.form)
-        base = _base_from_form(request.form, tubes)
+    except ValueError as exc:
+        return _render_bench(page, str(exc), 400, raw_form)
+    # The base is chosen from the rows submitted *this time*, not from the
+    # last saved ledger.  A missing/stale choice is a 400 that echoes the
+    # typed rows and the current base options so the craftsman can re-pick.
+    base = _base_from_form(request.form, tubes)
+    base_error = _base_selection_error(base, tubes)
+    if base_error:
+        return _render_bench(page, base_error, 400, raw_form)
+    try:
         validate_input(_tube_objects(tubes), _voice_objects(voices), {}, base)
     except ValueError as exc:
-        return _render_bench(page, str(exc), 400, _raw_form_from_request(request.form))
-    if base not in {t["code"] for t in tubes}:
-        return _render_bench(
-            page,
-            f"基准管 {base} 不在最新管表中，请重新选择基准管",
-            400,
-            _raw_form_from_request(request.form),
-        )
+        return _render_bench(page, str(exc), 400, raw_form)
     _save_and_solve(page, tubes, voices, base)
     return redirect(url_for("main.bench", page=page), code=303)
 
@@ -374,20 +402,24 @@ def action(page):
     if page not in PAGES:
         return "未知页面", 404
     action_raw = (request.form.get("action") or "").strip()
+    raw_form = _raw_form_from_request(request.form)
     try:
         tubes = _tubes_from_form(request.form)
         voices = _voices_from_form(request.form)
         base = _base_from_form(request.form, tubes)
     except ValueError as exc:
-        return _render_bench(page, str(exc), 400, _raw_form_from_request(request.form))
+        return _render_bench(page, str(exc), 400, raw_form)
 
     if action_raw.startswith("lock:"):
         idx = int(action_raw.split(":", 1)[1])
         try:
             _validate_rows(tubes, voices)
         except ValueError as exc:
-            return _render_bench(page, f"锁定失败：{exc}", 400)
-        return _action_lock(page, tubes, voices, idx, base)
+            return _render_bench(page, f"锁定失败：{exc}", 400, raw_form)
+        # Locking only needs the row sanity check; the base choice may still
+        # be unset.  Never persist a base code that is not in this entry.
+        base_for_save = base if _base_selection_error(base, tubes) is None else ""
+        return _action_lock(page, tubes, voices, idx, base_for_save)
     if action_raw.startswith("unlock:"):
         return _action_unlock(page, voices, int(action_raw.split(":", 1)[1]))
     # everything else behaves like solve
@@ -396,20 +428,24 @@ def action(page):
 
 @bp.post("/bench/<page>/preview")
 def preview(page):
-    """Recompute a plan from the latest measurements + locks, no archive.
+    """Trial plan from the rows currently in the form plus stored locks.
 
-    Used for live "current suggestion" feedback.  Nothing is persisted; the
-    form values are not yet the measurement of record.
+    The craftsman may be on a brand-new page or have renamed/deleted rows
+    since the last save, so the calculation always uses the submitted rows and
+    the submitted base choice.  Locks are the ones already stored in SQLite
+    (re-checked against the submitted measurements); this endpoint never
+    writes anything.
     """
     if page not in PAGES:
         return "未知页面", 404
     page_data = store.load_page(page)
-    if not page_data["tubes"]:
-        return jsonify(ok=False, error="本页尚无实测数据"), 404
     try:
         tubes = _tubes_from_form(request.form)
         voices = _voices_from_form(request.form)
         base = _base_from_form(request.form, tubes)
+        base_error = _base_selection_error(base, tubes)
+        if base_error:
+            raise ValueError(base_error)
         validate_input(_tube_objects(tubes), _voice_objects(voices), {}, base)
     except ValueError as exc:
         return jsonify(ok=False, error=str(exc)), 400

@@ -62,12 +62,16 @@
               <span class="tag">已锁 {{ locked.tube_code }}（{{ locked.locked_len }} mm / {{ '%.2f'|format(locked.locked_freq) }} Hz）</span>
               <input type="hidden" name="voice_lock{{ i }}" value="{{ locked.tube_code }}">
             {% else %}
-              <select name="voice_lock{{ i }}">
-                <option value="none">不锁</option>
-                {% for t in page_data.tubes %}
-                  <option value="{{ t.code }}" {{ 'selected' if v.lock_tube == t.code else '' }}>
-                    {{ t.code }}（{{ t.length_mm }} mm / {{ '%.2f'|format(t.freq_hz) }} Hz）
-                  </option>
+              <select name="voice_lock{{ i }}" class="tube-pick lock-pick">
+                <option value="none" {{ 'selected' if v.lock_tube == 'none' else '' }}>不锁</option>
+                {% for ti in range(rows) %}
+                  {% set t = form.tubes[ti] if ti < form.tubes|length else {} %}
+                  {% if t.code and t.code|trim %}
+                    <option value="{{ t.code }}" data-row="{{ ti }}"
+                      {{ 'selected' if v.lock_tube == t.code else '' }}>
+                      {{ t.code }}（{{ t.length_mm | fmt_num }} mm / {{ t.freq_hz | fmt_num(2) }} Hz）
+                    </option>
+                  {% endif %}
                 {% endfor %}
               </select>
             {% endif %}
@@ -87,21 +91,28 @@
     <h2>基准管</h2>
     <div class="base-row">
       <label>基准管
-        <select name="base_tube">
-          {% for t in page_data.tubes %}
-            <option value="{{ t.code }}" {{ 'selected' if form.base_tube == t.code else '' }}>
-              {{ t.code }}（{{ t.length_mm }} mm / {{ '%.2f'|format(t.freq_hz) }} Hz）
-            </option>
+        <select name="base_tube" id="base-tube" class="tube-pick base-pick" autocomplete="off">
+          <option value="" {{ 'selected' if not form.base_tube else '' }}>— 请从本次录入的管中选择 —</option>
+          {% for ti in range(rows) %}
+            {% set t = form.tubes[ti] if ti < form.tubes|length else {} %}
+            {% if t.code and t.code|trim %}
+              <option value="{{ t.code }}" data-row="{{ ti }}"
+                {{ 'selected' if form.base_tube == t.code else '' }}>
+                {{ t.code }}{% if t.length_mm or t.freq_hz %}（{{ t.length_mm | fmt_num }} mm / {{ t.freq_hz | fmt_num(2) }} Hz）{% endif %}
+              </option>
+            {% endif %}
           {% endfor %}
         </select>
       </label>
-      <span class="hint">基准声部（频率比 1）锁定基准管本身且不截短；换基准管会整表重算。</span>
+      <span class="hint">基准取自<b>本表本次录入</b>的管，无需先保存；下拉框随录入实时更新。
+        给所选管改号会继续选中原来那行；删掉所选管后须重新选择。基准声部（频率比 1）即基准管且不截短，换基准会整表重算。</span>
     </div>
+    <p id="base-hint" class="base-hint" role="alert"></p>
 
     <div class="actions">
-      <button type="submit" name="action" value="solve" class="primary">按最新实测与锁定重排</button>
+      <button type="submit" name="action" value="solve" class="primary">按本次选择重排</button>
       <button type="button" id="preview-btn" class="ghost">试算（不保存）</button>
-      <span class="hint">「重排」用最新实测与锁定保存并给建议；「试算」只看结果不落库。
+      <span class="hint">「重排」按本表当前录入与所选基准计算，保存实测并按已存锁定给建议、存档；「试算」同样按本次选择计算，但不落库、不写 SQLite。
         锁定按表单里刚填的实测长度与基频认定该管；锁定管不截、不换位。</span>
     </div>
     <div id="preview-out" class="banner" hidden></div>
@@ -163,37 +174,176 @@
 </section>
 
 <script>
-  document.getElementById('preview-btn').addEventListener('click', async function () {
-    var form = this.closest('form');
-    var out = document.getElementById('preview-out');
-    out.hidden = false;
-    out.className = 'banner';
-    out.textContent = '试算中…';
-    try {
-      var res = await fetch('{{ url_for("main.preview", page=page) }}', {
-        method: 'POST',
-        body: new FormData(form),
-      });
-      var data = await res.json();
-      if (data.error) {
-        out.className = 'banner error';
-        out.textContent = data.error;
-      } else if (!data.ok) {
-        out.className = 'banner warn';
-        out.textContent = data.message || '无解';
-      } else {
-        var lines = ['基准管 ' + data.base_tube + '，总截量 ' + data.total_cut + ' mm'];
-        data.assignments.forEach(function (a) {
-          lines.push(a.position + ' ← ' + a.tube_code + '，截 ' + a.cut_mm + ' mm → ' +
-            a.final_freq.toFixed(2) + ' Hz（偏差 ' + a.delta_hz.toFixed(2) + '）');
-        });
-        out.className = 'banner ok';
-        out.textContent = lines.join('；');
+(function () {
+  var form = document.querySelector('form.entry-form');
+  if (!form) return;
+  var ROWS = {{ rows }};
+  var baseSelect = document.getElementById('base-tube');
+  var baseHint = document.getElementById('base-hint');
+  var previewOut = document.getElementById('preview-out');
+  var previewBtn = document.getElementById('preview-btn');
+
+  function fieldEl(i, kind) {
+    return form.querySelector('input[name="tube_' + kind + i + '"]');
+  }
+  function rowVal(i, kind) {
+    var el = fieldEl(i, kind);
+    return el ? el.value.trim() : '';
+  }
+  function tubeLabel(i, code) {
+    var len = rowVal(i, 'len'), freq = rowVal(i, 'freq'), extra = [];
+    if (len) extra.push(len + ' mm');
+    if (freq) extra.push(freq + ' Hz');
+    return code + (extra.length ? '（' + extra.join(' / ') + '）' : '');
+  }
+  function enteredRows() {
+    var rows = [];
+    for (var i = 0; i < ROWS; i++) {
+      var code = rowVal(i, 'code');
+      if (code) rows.push({ row: i, code: code });
+    }
+    return rows;
+  }
+  function optionForRow(select, row) {
+    for (var i = 0; i < select.options.length; i++) {
+      if (select.options[i].getAttribute('data-row') === String(row)) return select.options[i];
+    }
+    return null;
+  }
+  function selectedRow(select) {
+    var opt = select.options[select.selectedIndex];
+    if (!opt || opt.value === '') return null;
+    var row = opt.getAttribute('data-row');
+    return row === null ? null : parseInt(row, 10);
+  }
+  function showBaseHint(msg, isError) {
+    if (!baseHint) return;
+    baseHint.textContent = msg || '';
+    baseHint.className = 'base-hint' + (isError ? ' error' : '');
+  }
+
+  // The base choice is tracked by table row, so renaming the chosen tube's
+  // code keeps the same physical row selected; clearing that row drops the
+  // choice and forces an explicit re-selection.
+  var baseRow = baseSelect ? selectedRow(baseSelect) : null;
+
+  function rebuildBase() {
+    if (!baseSelect) return;
+    var previousRow = baseRow;
+    while (baseSelect.options.length > 1) baseSelect.remove(1);  // keep placeholder
+    enteredRows().forEach(function (t) {
+      var opt = document.createElement('option');
+      opt.value = t.code;
+      opt.setAttribute('data-row', String(t.row));
+      opt.textContent = tubeLabel(t.row, t.code);
+      baseSelect.appendChild(opt);
+    });
+    var kept = previousRow !== null ? optionForRow(baseSelect, previousRow) : null;
+    if (kept) {
+      kept.selected = true;
+      baseRow = previousRow;
+      showBaseHint('');
+    } else {
+      baseSelect.selectedIndex = 0;
+      baseRow = null;
+      if (previousRow !== null) {
+        showBaseHint('所选基准管所在行已清空或编号为空，请从本次录入的管中重新选择基准管。', true);
       }
-    } catch (err) {
-      out.className = 'banner error';
-      out.textContent = '试算失败：' + err;
+    }
+  }
+
+  if (baseSelect) {
+    baseSelect.addEventListener('change', function () {
+      baseRow = selectedRow(baseSelect);
+      showBaseHint(baseRow === null ? '请从本次录入的管中选择基准管。' : '', baseRow === null);
+    });
+  }
+
+  // Lock selectors offer the same current rows; "不锁" stays at index 0.
+  var lockSelects = Array.prototype.slice.call(form.querySelectorAll('select.lock-pick'));
+  function rebuildLock(sel) {
+    var previousRow = selectedRow(sel);
+    var previousValue = sel.value;
+    while (sel.options.length > 1 && sel.options[1].value !== 'none') sel.remove(1);
+    enteredRows().forEach(function (t) {
+      var opt = document.createElement('option');
+      opt.value = t.code;
+      opt.setAttribute('data-row', String(t.row));
+      opt.textContent = tubeLabel(t.row, t.code);
+      sel.appendChild(opt);
+    });
+    var kept = previousRow !== null ? optionForRow(sel, previousRow) : null;
+    if (kept) { kept.selected = true; return; }
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === previousValue) { sel.options[i].selected = true; return; }
+    }
+    sel.options[0].selected = true;
+  }
+  function rebuildPicks() {
+    rebuildBase();
+    lockSelects.forEach(rebuildLock);
+  }
+
+  form.addEventListener('input', function (ev) {
+    var name = ev.target.name || '';
+    if (name.indexOf('tube_code') === 0 || name.indexOf('tube_len') === 0 ||
+        name.indexOf('tube_freq') === 0 || name.indexOf('tube_cut') === 0) {
+      rebuildPicks();
     }
   });
+
+  // Client-side guard for 重排; the server repeats the same check.
+  form.addEventListener('submit', function (ev) {
+    var submitter = ev.submitter;
+    if (submitter && submitter.name === 'action' && submitter.value === 'solve' &&
+        baseSelect && baseSelect.value === '') {
+      ev.preventDefault();
+      showBaseHint('请先从本次录入的管中选择基准管，再试算或重排。', true);
+      if (baseSelect.scrollIntoView) baseSelect.scrollIntoView({ block: 'center' });
+    }
+  });
+
+  // 试算：发送整张表单（含当前基准选择），服务端不落库。
+  if (previewBtn) {
+    previewBtn.addEventListener('click', async function () {
+      var out = previewOut;
+      if (baseSelect && baseSelect.value === '') {
+        out.hidden = false;
+        out.className = 'banner error';
+        out.textContent = '请先从本次录入的管中选择基准管（下拉框随录入实时更新）。';
+        showBaseHint('请先选择基准管。', true);
+        return;
+      }
+      out.hidden = false;
+      out.className = 'banner';
+      out.textContent = '试算中…';
+      try {
+        var res = await fetch('{{ url_for("main.preview", page=page) }}', {
+          method: 'POST',
+          body: new FormData(form),
+        });
+        var data = await res.json();
+        if (data.error) {
+          out.className = 'banner error';
+          out.textContent = data.error;
+        } else if (!data.ok) {
+          out.className = 'banner warn';
+          out.textContent = data.message || '无解';
+        } else {
+          var lines = ['基准管 ' + data.base_tube + '，总截量 ' + data.total_cut + ' mm'];
+          data.assignments.forEach(function (a) {
+            lines.push(a.position + ' ← ' + a.tube_code + '，截 ' + a.cut_mm + ' mm → ' +
+              a.final_freq.toFixed(2) + ' Hz（偏差 ' + a.delta_hz.toFixed(2) + '）');
+          });
+          out.className = 'banner ok';
+          out.textContent = lines.join('；');
+        }
+      } catch (err) {
+        out.className = 'banner error';
+        out.textContent = '试算失败：' + err;
+      }
+    });
+  }
+})();
 </script>
 {% endblock %}
